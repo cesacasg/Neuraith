@@ -4,6 +4,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, Optional
 
+from core.events.event_schema import build_event_payload
 from core.events.event_bus import EVENT_BUS
 
 
@@ -70,6 +71,35 @@ class ReflexEngine:
             },
         )
 
+        outcome = self._provisional_outcome(risk_score, selected_action)
+        # Publica resultado provisional sin bloquear usuarios ni ejecutar acciones destructivas.
+        EVENT_BUS.publish(
+            "reflex.outcome",
+            build_event_payload(
+                source="core.reflex.reflex_engine",
+                event_type="reflex.outcome",
+                privacy_level=data.get("privacy_level", "strict"),
+                data={
+                    "context_id": context_id,
+                    "selected_action": selected_action,
+                    "risk_score": risk_score,
+                    "outcome": outcome,
+                    "reason": reason,
+                    "non_destructive": True,
+                    "privacy_level": data.get("privacy_level", "strict"),
+                },
+                quality={
+                    "errors": [],
+                    "partial": outcome != "observed",
+                    "capabilities": {
+                        "provisional_outcome": True,
+                        "non_destructive": True,
+                        "content_capture": False,
+                    },
+                },
+            ),
+        )
+
     def get_memory_snapshot(self) -> list[Dict[str, Any]]:
         # Expone una copia de la memoria corta para diagnóstico controlado.
         return list(self._memory)
@@ -90,6 +120,14 @@ class ReflexEngine:
         if risk_score < 0.80:
             return "friction_probe"
         return "escalate_observation"
+
+    def _provisional_outcome(self, risk_score: float, selected_action: str) -> str:
+        # Outcome inicial basado solo en señales abstractas disponibles.
+        if selected_action == "observe_only" and risk_score < 0.30:
+            return "observed"
+        if selected_action in {"increase_sampling", "friction_probe", "escalate_observation"}:
+            return "needs_more_signal"
+        return "unknown"
 
     def _extract_context_id(self, data: Dict[str, Any]) -> Optional[str]:
         # Usa un identificador de contexto solo si ya existe en la señal recibida.

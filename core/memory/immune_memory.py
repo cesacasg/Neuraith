@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import uuid
 from typing import Any, Deque, Dict, Optional
 
+from core.events.event_schema import build_event_payload
 from core.events.event_bus import EVENT_BUS
 
 
@@ -37,6 +38,7 @@ class ImmuneMemory:
             return
         EVENT_BUS.subscribe("risk.signal", self.handle_risk_signal)
         EVENT_BUS.subscribe("reflex.action", self.handle_reflex_action)
+        EVENT_BUS.subscribe("reflex.outcome", self.handle_reflex_outcome)
         EVENT_BUS.subscribe("telemetry.session", self.handle_session_telemetry)
         self._registered = True
 
@@ -74,6 +76,53 @@ class ImmuneMemory:
 
         self._episodes.append(episode)
         self._publish_recorded(episode)
+
+    def handle_reflex_outcome(self, event: Dict[str, Any]) -> None:
+        # Evalúa efectividad provisional usando solo señales abstractas.
+        payload = self._event_data(event)
+        data = payload.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+
+        risk_score = self._safe_float(data.get("risk_score"))
+        selected_action = data.get("selected_action")
+        outcome = data.get("outcome")
+        context_id = self._extract_context_id(data)
+        signal_bands = self._latest_signal_bands(risk_score)
+        effectiveness = self._evaluate_effectiveness(
+            risk_score=risk_score,
+            selected_action=selected_action,
+            outcome=outcome,
+            signal_bands=signal_bands,
+        )
+
+        EVENT_BUS.publish(
+            "immune.reflex.effectiveness",
+            build_event_payload(
+                source="core.memory.immune_memory",
+                event_type="immune.reflex.effectiveness",
+                privacy_level=payload.get("privacy_level", "strict"),
+                data={
+                    "context_id": context_id,
+                    "risk_score": risk_score,
+                    "selected_action": selected_action,
+                    "outcome": outcome,
+                    "effectiveness": effectiveness,
+                    "signal_bands": signal_bands,
+                    "non_personal": True,
+                },
+                quality={
+                    "errors": [],
+                    "partial": effectiveness in {"needs_more_signal", "unknown"},
+                    "capabilities": {
+                        "rule_based": True,
+                        "in_memory_only": True,
+                        "ml_used": False,
+                        "personal_data_stored": False,
+                    },
+                },
+            ),
+        )
 
     def handle_session_telemetry(self, event: Dict[str, Any]) -> None:
         # Guarda solo bandas abstractas de sesión, nunca contenido ni texto.
@@ -151,6 +200,37 @@ class ImmuneMemory:
             "entropy": self._band(session_summary.get("entropy_score")),
             "error_ratio": self._band(session_summary.get("error_ratio")),
         }
+
+    def _latest_signal_bands(self, risk_score: Optional[float]) -> Dict[str, str]:
+        # Reusa el resumen abstracto de sesión más reciente si existe.
+        if self._episodes:
+            last_bands = self._episodes[-1].get("signal_bands")
+            if isinstance(last_bands, dict):
+                return dict(last_bands)
+        return self._signal_bands(risk_score, self._last_session)
+
+    def _evaluate_effectiveness(
+        self,
+        *,
+        risk_score: Optional[float],
+        selected_action: Any,
+        outcome: Any,
+        signal_bands: Dict[str, str],
+    ) -> str:
+        # Evaluación mínima, explicable y sin ML.
+        if outcome not in {"observed", "needs_more_signal", "unknown"}:
+            return "unknown"
+        if risk_score is None or not isinstance(selected_action, str):
+            return "unknown"
+        if outcome == "needs_more_signal":
+            return "needs_more_signal"
+        if outcome == "observed" and risk_score < 0.30 and selected_action == "observe_only":
+            return "neutral"
+        if outcome == "observed" and risk_score >= 0.60:
+            return "potentially_effective"
+        if signal_bands.get("risk") == "high" and selected_action == "observe_only":
+            return "potential_adaptation"
+        return "neutral"
 
     def _confidence(self, risk_before: Optional[float]) -> float:
         # La confianza inicial sube si existe riesgo y resumen de sesión reciente.

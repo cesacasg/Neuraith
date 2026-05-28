@@ -37,9 +37,19 @@ def on_reflex_action(event:dict) -> None:
     print("=== [BUS] Reflex Action ===")
     print(json.dumps(event, indent=4))
 
+def on_reflex_outcome(event:dict) -> None:
+    #Imprime resultados provisionales de acciones reflexivas no destructivas.
+    print("=== [BUS] Reflex Outcome ===")
+    print(json.dumps(event, indent=4))
+
 def on_immune_memory_recorded(event:dict) -> None:
     #Imprime episodios de memoria inmune sin datos personales.
     print("=== [BUS] Immune Memory Recorded ===")
+    print(json.dumps(event, indent=4))
+
+def on_immune_reflex_effectiveness(event:dict) -> None:
+    #Imprime evaluación provisional de efectividad reflexiva.
+    print("=== [BUS] Immune Reflex Effectiveness ===")
     print(json.dumps(event, indent=4))
 
 def register_listeners():
@@ -56,5 +66,7 @@ def register_listeners():
     EVENT_BUS.subscribe("telemetry.session", on_session_telemetry)
     EVENT_BUS.subscribe("risk.signal", on_risk_signal)
     EVENT_BUS.subscribe("reflex.action", on_reflex_action)
+    EVENT_BUS.subscribe("reflex.outcome", on_reflex_outcome)
     EVENT_BUS.subscribe("immune.memory.recorded", on_immune_memory_recorded)
+    EVENT_BUS.subscribe("immune.reflex.effectiveness", on_immune_reflex_effectiveness)
     registered = True
