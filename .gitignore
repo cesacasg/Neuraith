@@ -1,0 +1,32 @@
+# Entornos virtuales locales
+.venv/
+venv/
+
+# Cachés de Python
+__pycache__/
+*.pyc
+
+# Cachés de pruebas
+.pytest_cache/
+
+# Archivos del sistema operativo
+.DS_Store
+
+# Respaldos y temporales
+*.save
+*.tmp
+*.temp
+*.bak
+*~
+
+# Logs locales
+logs/
+*.log
+
+# Secretos y configuración local
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+secrets/
