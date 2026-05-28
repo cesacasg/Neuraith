@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import hashlib
 import os
 import socket
 import time
@@ -9,23 +7,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
+from core.common.privacy import redact_if_strict, stable_hash
+from core.common.signals import band, clamp01, safe_float
+from core.common.time_utils import utc_now_iso
+from core.events.event_schema import build_event_payload
 from core.events.event_bus import EVENT_BUS
-
-
-def _utc_now_iso() -> str:
-    # Retorna timestamps UTC con zona horaria explícita.
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _stable_hash(value: str, salt: Optional[str] = None) -> str:
-    # Genera hashes estables para evitar exponer identificadores directos.
-    raw = (salt or "") + value
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _clamp01(value: float) -> float:
-    # Mantiene la confianza entre 0.0 y 1.0.
-    return float(max(0.0, min(1.0, value)))
 
 
 def _signal(
@@ -39,7 +25,7 @@ def _signal(
     return {
         "value": value,
         "method": method,
-        "confidence": _clamp01(confidence),
+        "confidence": clamp01(confidence),
         "evidence": evidence or {},
         "limitations": limitations,
     }
@@ -56,7 +42,7 @@ class NetworkTelemetry:
             self.privacy_mode = "strict"
 
         hostname = self._safe_hostname()
-        self.device_id = _stable_hash(hostname, salt=self._salt)
+        self.device_id = stable_hash(hostname, salt=self._salt)
 
         # La prueba de latencia es opcional para evitar tráfico externo obligatorio.
         self.probe_enabled = os.environ.get("AUREON_NETWORK_PROBE_ENABLED", "false").lower().strip() == "true"
@@ -83,13 +69,15 @@ class NetworkTelemetry:
             return None
         if self.privacy_mode == "debug":
             return ip
-        return _stable_hash(ip, salt=self._salt)
+        redacted = redact_if_strict(ip, label="ip")
+        return redacted["hash"]
 
     def _mask_text(self, text: str) -> str:
         # En strict no se exponen nombres de interfaces o destinos.
         if self.privacy_mode == "debug":
             return text
-        return _stable_hash(text, salt=self._salt)
+        redacted = redact_if_strict(text, label="network_text")
+        return redacted["hash"]
 
     def _primary_ip(self) -> Tuple[Dict[str, Any], List[str]]:
         errors: List[str] = []
@@ -120,14 +108,14 @@ class NetworkTelemetry:
         try:
             io = psutil.net_io_counters()
             value = {
-                "bytes_sent": io.bytes_sent,
-                "bytes_recv": io.bytes_recv,
-                "packets_sent": io.packets_sent,
-                "packets_recv": io.packets_recv,
-                "errin": io.errin,
-                "errout": io.errout,
-                "dropin": io.dropin,
-                "dropout": io.dropout,
+                "bytes_sent": int(safe_float(io.bytes_sent)),
+                "bytes_recv": int(safe_float(io.bytes_recv)),
+                "packets_sent": int(safe_float(io.packets_sent)),
+                "packets_recv": int(safe_float(io.packets_recv)),
+                "errin": int(safe_float(io.errin)),
+                "errout": int(safe_float(io.errout)),
+                "dropin": int(safe_float(io.dropin)),
+                "dropout": int(safe_float(io.dropout)),
             }
             return (
                 _signal(
@@ -179,8 +167,8 @@ class NetworkTelemetry:
                 {
                     "name": self._mask_text(name),
                     "is_up": getattr(st, "isup", None) if st else None,
-                    "speed_mbps": getattr(st, "speed", None) if st else None,
-                    "mtu": getattr(st, "mtu", None) if st else None,
+                    "speed_mbps": int(safe_float(getattr(st, "speed", 0))) if st else None,
+                    "mtu": int(safe_float(getattr(st, "mtu", 0))) if st else None,
                     "ipv4": self._mask_ip(ipv4),
                 }
             )
@@ -197,7 +185,7 @@ class NetworkTelemetry:
         value = {
             "count": len(items),
             "items": items[:25],
-            "derived_fingerprint": _stable_hash(fp_raw, salt=self._salt),
+            "derived_fingerprint": stable_hash(fp_raw, salt=self._salt),
         }
 
         return (
@@ -226,7 +214,7 @@ class NetworkTelemetry:
         except Exception as exc:
             errors.append(f"dns_read_error:{type(exc).__name__}")
 
-        servers_out = servers if self.privacy_mode == "debug" else [_stable_hash(server, salt=self._salt) for server in servers]
+        servers_out = servers if self.privacy_mode == "debug" else [stable_hash(server, salt=self._salt) for server in servers]
 
         return (
             _signal(
@@ -272,6 +260,7 @@ class NetworkTelemetry:
                     "enabled": True,
                     "target": target if self.privacy_mode == "debug" else self._mask_text(target),
                     "connect_ms": None if ms is None else round(ms, 3),
+                    "latency_band": None if ms is None else band(safe_float(ms) / 1000.0),
                 },
                 method="tcp_connect_probe",
                 confidence=0.85 if ms is not None else 0.35,
@@ -299,12 +288,11 @@ class NetworkTelemetry:
             "latency_probe_enabled": self.probe_enabled,
         }
 
-        return {
-            "timestamp": _utc_now_iso(),
-            "source": "core.telemetry.network",
-            "event_type": "telemetry.network",
-            "privacy_level": self.privacy_mode,
-            "data": {
+        payload = build_event_payload(
+            source="core.telemetry.network",
+            event_type="telemetry.network",
+            privacy_level=self.privacy_mode,
+            data={
                 "device_id": self.device_id,
                 "signals": {
                     "primary_ip": primary_ip_signal,
@@ -314,12 +302,15 @@ class NetworkTelemetry:
                     "latency": latency_signal,
                 },
             },
-            "quality": {
+            quality={
                 "errors": errors,
                 "partial": len(errors) > 0,
                 "capabilities": capabilities,
             },
-        }
+        )
+        # Mantiene timestamp UTC explícito usando el helper común.
+        payload["timestamp"] = utc_now_iso()
+        return payload
 
     def publish(self) -> None:
         # Publica la telemetría de red exclusivamente mediante el Event Bus.

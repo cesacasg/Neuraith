@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Any
 
+from core.events.event_schema import build_event_payload
+
 class EventBus:
     def __init__(self, max_events: int = 1000):
         self._subscribers: Dict[str, List[Callable[[Dict[str, Any]], None]]] = {}
@@ -28,10 +30,14 @@ class EventBus:
         if not isinstance(event_name, str) or not event_name.strip():
             raise ValueError("event_name debe ser un string no vacío")
 
+        normalized_payload = self._normalize_payload(event_name, payload)
+
         event = {
             "event": event_name,
             "data": payload  or {},
-            "timestamp": datetime.now(timezone.utc).isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            #Contrato estándar agregado de forma gradual sin romper el sobre legacy.
+            "schema": normalized_payload,
         }
 
         # guardar historial
@@ -64,5 +70,31 @@ class EventBus:
             overflow = len(self._events_log) - self._max_events
             del self._events_log[:overflow]
 
-EVENT_BUS = EventBus()
+    def _normalize_payload(self, event_name: str, payload: Dict[str, Any] | None) -> Dict[str, Any]:
+        #Si el payload ya cumple el contrato estándar, se conserva sin cambios.
+        if self._is_standard_payload(payload):
+            return payload
 
+        #Si el payload todavía es legacy, se envuelve para exponer el contrato v0.2
+        #sin alterar event["data"], que siguen usando los módulos actuales.
+        return build_event_payload(
+            source="core.events.event_bus",
+            event_type=event_name,
+            data=payload or {},
+        )
+
+    def _is_standard_payload(self, payload: Dict[str, Any] | None) -> bool:
+        #Validación mínima del contrato recomendado para eventos AUREON v0.2.
+        if not isinstance(payload, dict):
+            return False
+
+        required_fields = {
+            "timestamp",
+            "source",
+            "event_type",
+            "privacy_level",
+            "data",
+        }
+        return required_fields.issubset(payload.keys())
+
+EVENT_BUS = EventBus()

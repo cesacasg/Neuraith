@@ -1,30 +1,16 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from datetime import datetime, timezone
-import hashlib
 import os
 import time
 import uuid
 from typing import Any, Deque, Dict, List, Optional
 
+from core.common.privacy import stable_hash
+from core.common.signals import band, clamp01, safe_float
+from core.common.time_utils import utc_now_iso
+from core.events.event_schema import build_event_payload
 from core.events.event_bus import EVENT_BUS
-
-
-def _utc_now_iso() -> str:
-    # Retorna timestamps UTC con zona horaria explícita.
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _clamp01(value: float) -> float:
-    # Mantiene puntajes y confianza dentro del rango 0.0 a 1.0.
-    return float(max(0.0, min(1.0, value)))
-
-
-def _stable_hash(value: str, salt: Optional[str] = None) -> str:
-    # Hash estable no reversible para proteger identificadores de sesión.
-    raw = (salt or "") + value
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 class SessionTelemetry:
@@ -43,7 +29,7 @@ class SessionTelemetry:
             self.privacy_mode = "strict"
 
         self.session_id: Optional[str] = None
-        self.started_at_utc: Optional[datetime] = None
+        self.started_at_utc: Optional[str] = None
         self.started_at_mono: Optional[float] = None
         self.last_event_mono: Optional[float] = None
 
@@ -60,8 +46,8 @@ class SessionTelemetry:
     def start_session(self) -> str:
         # Crea una sesión nueva con identificador hasheado y no reversible.
         raw_id = f"{uuid.uuid4().hex}:{time.time_ns()}"
-        self.session_id = _stable_hash(raw_id, salt=self._salt)
-        self.started_at_utc = datetime.now(timezone.utc)
+        self.session_id = stable_hash(raw_id, salt=self._salt)
+        self.started_at_utc = utc_now_iso()
         self.started_at_mono = time.monotonic()
         self.last_event_mono = None
 
@@ -118,9 +104,9 @@ class SessionTelemetry:
             self.start_session()
 
         duration = self._duration_seconds()
-        events_per_second = self.total_events / max(duration, 0.001)
+        events_per_second = safe_float(self.total_events) / max(duration, 0.001)
         burstiness = self._burstiness()
-        error_ratio = self.error_events / max(self.total_events, 1)
+        error_ratio = clamp01(safe_float(self.error_events) / max(self.total_events, 1))
         friction_score = self._friction_score(error_ratio)
         continuity_score = self._continuity_score()
         entropy_score = self._entropy_score()
@@ -142,12 +128,11 @@ class SessionTelemetry:
             behavior_hints=behavior_hints,
         )
 
-        return {
-            "timestamp": _utc_now_iso(),
-            "source": "core.telemetry.session",
-            "event_type": "telemetry.session",
-            "privacy_level": self.privacy_mode,
-            "data": {
+        payload = build_event_payload(
+            source="core.telemetry.session",
+            event_type="telemetry.session",
+            privacy_level=self.privacy_mode,
+            data={
                 "session_id": self.session_id,
                 "session_duration_seconds": round(duration, 3),
                 "total_events": self.total_events,
@@ -159,8 +144,15 @@ class SessionTelemetry:
                 "entropy_score": entropy_score,
                 "timing_anomalies": timing_anomalies,
                 "behavior_hints": behavior_hints,
+                "signal_bands": {
+                    "burstiness": band(burstiness),
+                    "error_ratio": band(error_ratio),
+                    "friction_score": band(friction_score),
+                    "continuity_score": band(continuity_score),
+                    "entropy_score": band(entropy_score),
+                },
             },
-            "quality": {
+            quality={
                 "signal_quality": signal_quality,
                 "partial": False,
                 "errors": [],
@@ -170,9 +162,13 @@ class SessionTelemetry:
                     "content_capture": False,
                 },
             },
-            "confidence": confidence,
-            "observations": observations,
-        }
+        )
+        # Campos extendidos que BasicAnalyzer ya consume para señales cognitivas.
+        payload["confidence"] = confidence
+        payload["observations"] = observations
+        # Mantiene timestamp UTC explícito usando el helper común.
+        payload["timestamp"] = utc_now_iso()
+        return payload
 
     def publish(self) -> None:
         # Publica la telemetría de sesión exclusivamente mediante el Event Bus.
@@ -208,12 +204,12 @@ class SessionTelemetry:
 
         if recent_10s <= 0:
             return 0.0
-        return _clamp01(recent_1s / max(recent_10s, 1))
+        return clamp01(recent_1s / max(recent_10s, 1))
 
     def _friction_score(self, error_ratio: float) -> float:
         # Combina errores y fricción abstracta para estimar dificultad de sesión.
-        friction_ratio = self.friction_events / max(self.total_events, 1)
-        return _clamp01((error_ratio * 0.6) + (friction_ratio * 0.4))
+        friction_ratio = safe_float(self.friction_events) / max(self.total_events, 1)
+        return clamp01((error_ratio * 0.6) + (friction_ratio * 0.4))
 
     def _continuity_score(self) -> float:
         # Penaliza pausas muy largas o intervalos extremadamente irregulares.
@@ -227,7 +223,7 @@ class SessionTelemetry:
 
         variance = sum((value - avg) ** 2 for value in intervals) / len(intervals)
         variation = (variance ** 0.5) / avg
-        return _clamp01(1.0 - min(1.0, variation / 2.0))
+        return clamp01(1.0 - min(1.0, variation / 2.0))
 
     def _entropy_score(self) -> float:
         # Estima diversidad de tipos abstractos de eventos, no contenido.
@@ -235,13 +231,13 @@ class SessionTelemetry:
             return 0.0
 
         unique_types = len(self.event_types)
-        return _clamp01(unique_types / 7.0)
+        return clamp01(unique_types / 7.0)
 
     def _timing_anomalies(self) -> Dict[str, Any]:
         # Resume anomalías temporales sin capturar acciones específicas.
         return {
             "count": self.timing_anomalies_count,
-            "ratio": _clamp01(self.timing_anomalies_count / max(self.total_events, 1)),
+            "ratio": clamp01(safe_float(self.timing_anomalies_count) / max(self.total_events, 1)),
             "min_interval_ms": None if not self.intervals_ms else round(min(self.intervals_ms), 3),
         }
 
@@ -291,7 +287,7 @@ class SessionTelemetry:
     def _confidence(self, signal_quality: float) -> float:
         # La confianza se basa en calidad de señal y estabilidad temporal.
         anomaly_penalty = min(0.25, self.timing_anomalies_count * 0.03)
-        return _clamp01(signal_quality - anomaly_penalty)
+        return clamp01(signal_quality - anomaly_penalty)
 
     def _observations(
         self,

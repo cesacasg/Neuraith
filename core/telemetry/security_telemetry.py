@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import hashlib
 import os
 import socket
 import sys
@@ -9,23 +7,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
+from core.common.privacy import redact_if_strict, stable_hash
+from core.common.signals import band, clamp01, safe_float
+from core.common.time_utils import utc_now_iso
+from core.events.event_schema import build_event_payload
 from core.events.event_bus import EVENT_BUS
-
-
-def _utc_now_iso() -> str:
-    # Retorna timestamps UTC con zona horaria explícita.
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _stable_hash(value: str, salt: Optional[str] = None) -> str:
-    # Hash estable no reversible para proteger identificadores y textos sensibles.
-    raw = (salt or "") + value
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _clamp01(value: float) -> float:
-    # Mantiene la confianza entre 0.0 y 1.0.
-    return float(max(0.0, min(1.0, value)))
 
 
 def _signal(
@@ -39,7 +25,7 @@ def _signal(
     return {
         "value": value,
         "method": method,
-        "confidence": _clamp01(confidence),
+        "confidence": clamp01(confidence),
         "evidence": evidence or {},
         "limitations": limitations,
     }
@@ -57,7 +43,7 @@ class SecurityTelemetry:
             self.privacy_mode = "strict"
 
         hostname = self._safe_hostname()
-        self.device_id = _stable_hash(hostname, salt=self._salt)
+        self.device_id = stable_hash(hostname, salt=self._salt)
 
     def _safe_hostname(self) -> str:
         # Obtiene hostname solo para derivar un identificador hasheado.
@@ -70,7 +56,8 @@ class SecurityTelemetry:
         # En strict no se exponen nombres completos de procesos ni cmdline.
         if self.privacy_mode == "debug":
             return text
-        return _stable_hash(text, salt=self._salt)
+        redacted = redact_if_strict(text, label="security_text")
+        return redacted["hash"]
 
     def _check_root_indicators(self) -> Tuple[Dict[str, Any], List[str]]:
         errors: List[str] = []
@@ -217,9 +204,9 @@ class SecurityTelemetry:
         process_value = process_signal.get("value") if isinstance(process_signal.get("value"), dict) else {}
         ports_value = ports_signal.get("value") if isinstance(ports_signal.get("value"), dict) else {}
 
-        root_level = int(root_value.get("root_suspicious_level", 0) or 0)
-        suspicious_processes = int(process_value.get("count", 0) or 0)
-        listening_ports = int(ports_value.get("count", 0) or 0)
+        root_level = int(safe_float(root_value.get("root_suspicious_level", 0)))
+        suspicious_processes = int(safe_float(process_value.get("count", 0)))
+        listening_ports = int(safe_float(ports_value.get("count", 0)))
 
         hints: List[str] = []
         if root_level > 0:
@@ -238,9 +225,12 @@ class SecurityTelemetry:
         if errors:
             score += 0.05
 
+        score_hint = clamp01(score)
+
         return _signal(
             value={
-                "score_hint": _clamp01(score),
+                "score_hint": score_hint,
+                "score_band": band(score_hint),
                 "hints": hints,
                 "root_suspicious_level": root_level,
                 "suspicious_processes": suspicious_processes,
@@ -256,7 +246,7 @@ class SecurityTelemetry:
         value = root_signal.get("value") if isinstance(root_signal.get("value"), dict) else {}
         return {
             "root_suspicious_level": {
-                "value": int(value.get("root_suspicious_level", 0) or 0),
+                "value": int(safe_float(value.get("root_suspicious_level", 0))),
                 "method": root_signal.get("method", "unknown"),
                 "confidence": root_signal.get("confidence", 0.0),
                 "evidence": root_signal.get("evidence", {}),
@@ -268,7 +258,7 @@ class SecurityTelemetry:
         # Mantiene shape anterior value.count para consumidores existentes.
         value = signal.get("value") if isinstance(signal.get("value"), dict) else {}
         return {
-            "value": {"count": int(value.get("count", 0) or 0)},
+            "value": {"count": int(safe_float(value.get("count", 0)))},
             "method": signal.get("method", "unknown"),
             "confidence": signal.get("confidence", 0.0),
             "evidence": signal.get("evidence", {}),
@@ -294,19 +284,16 @@ class SecurityTelemetry:
             "listening_ports": self._legacy_count_alias(ports_signal),
         }
 
-        return {
-            "timestamp": _utc_now_iso(),
-            "source": "core.telemetry.security",
-            "event_type": "telemetry.security",
-            "privacy_level": self.privacy_mode,
-            "data": {
+        payload = build_event_payload(
+            source="core.telemetry.security",
+            event_type="telemetry.security",
+            privacy_level=self.privacy_mode,
+            data={
                 "device_id": self.device_id,
                 "platform": self.platform,
                 "signals": signals,
             },
-            # Alias temporal para compatibilidad con BasicAnalyzer actual.
-            "signals": signals,
-            "quality": {
+            quality={
                 "errors": errors,
                 "partial": len(errors) > 0,
                 "capabilities": {
@@ -315,7 +302,12 @@ class SecurityTelemetry:
                     "listening_ports_summary": "net_connections_access_limited" not in errors,
                 },
             },
-        }
+        )
+        # Alias temporal para compatibilidad con BasicAnalyzer actual.
+        payload["signals"] = signals
+        # Mantiene timestamp UTC explícito usando el helper común.
+        payload["timestamp"] = utc_now_iso()
+        return payload
 
     def publish(self) -> None:
         # Publica la telemetría de seguridad exclusivamente mediante el Event Bus.

@@ -6,10 +6,6 @@ Objetivo:
 - Proteger privacidad usando hash
 - Publicar el evento "telemetry.device" en el EventBus"""
 
-#Importa fecha y zona horaria para generar timestamps UTC explícitos
-from datetime import datetime, timezone
-#Importa haslib para crear hashes seguros de identificadores sensibles.
-import hashlib
 #Importa locale para obtener idioma/región del sistema
 import locale
 #Importa os para leer variables de entorno
@@ -22,25 +18,13 @@ import socket
 import uuid
 #Importa tipos para documentar mejor las estructuras de datos
 from typing import Any, Dict, Optional
+#Importa utilidades comunes de AUREON para evitar duplicar contratos y privacidad.
+from core.common.privacy import redact_if_strict, stable_hash
+from core.common.signals import clamp01
+from core.common.time_utils import utc_now_iso
+from core.events.event_schema import build_event_payload
 #Importa el bus de eventos global de AUREON
 from core.events.event_bus import EVENT_BUS
-#Define una función auxiliar para generar timestamps UTC en formato ISO
-def _utc_now_iso() -> str:
-    #Retorna fecha/hora actual en UTC con zona horaria explícita
-    return datetime.now(timezone.utc).isoformat()
-
-#Define una función auxiliar para limitar valores entre 0 y 1
-def _clamp01(value: float) -> float:
-    #Evita que la confianza sea menor a 0 o mayor a 1
-    return float(max(0.0, min(1.0,value)))
-
-#Define una función para generar hashes estables y no reversibles
-def _stable_hash(value: str, salt: Optional[str] = None) -> str:
-    #Une salt opcional + valor original
-    raw = (salt or "") + value
-
-    #Retorna SHA 256 en hexadecimal.
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 #Define una estructura estándar para señales de telemetría
 def _signal(
@@ -54,7 +38,7 @@ def _signal(
     return {
         "value": value,
         "method": method,
-        "confidence": _clamp01(confidence),
+        "confidence": clamp01(confidence),
         "evidence": evidence or {},
         "limitations": limitations,
     }
@@ -112,7 +96,7 @@ class DeviceTelemetry:
 
         #Identificador estable del dispositivo derivado de señales locales protegidas.
         device_fingerprint_raw = f"{hostname}:{mac_node or 'no-mac'}"
-        device_id = _stable_hash(device_fingerprint_raw, salt=self._salt)
+        device_id = stable_hash(device_fingerprint_raw, salt=self._salt)
 
         data: Dict[str, Any] = {
             "device_id": device_id,
@@ -149,23 +133,38 @@ class DeviceTelemetry:
             data["debug"] = {
                 "hostname": hostname,
                 "mac_node": mac_node,
-                "hostname_hash": _stable_hash(hostname, salt=self._salt),
-                "mac_node_hash": _stable_hash(mac_node, salt=self._salt) if mac_node else None,
+                "hostname_hash": stable_hash(hostname, salt=self._salt),
+                "mac_node_hash": stable_hash(mac_node, salt=self._salt) if mac_node else None,
             }
         else:
+            #redact_if_strict conserva solo hash estable y evita exponer valores directos.
+            hostname_redacted = redact_if_strict(hostname, label="hostname")
+            mac_node_redacted = redact_if_strict(mac_node, label="mac_node") if mac_node else None
+
             #En strict solo se publican derivados no reversibles.
             data["identifiers"] = {
-                "hostname_hash": _stable_hash(hostname, salt=self._salt),
-                "mac_node_hash": _stable_hash(mac_node, salt=self._salt) if mac_node else None,
+                "hostname_hash": hostname_redacted["hash"],
+                "mac_node_hash": mac_node_redacted["hash"] if mac_node_redacted else None,
             }
 
-        return {
-            "timestamp": _utc_now_iso(),
-            "source": "core.telemetry.device",
-            "event_type": "telemetry.device",
-            "privacy_level": self.privacy_mode,
-            "data": data,
-        }
+        payload = build_event_payload(
+            source="core.telemetry.device",
+            event_type="telemetry.device",
+            data=data,
+            privacy_level=self.privacy_mode,
+            quality={
+                "errors": [],
+                "partial": False,
+                "capabilities": {
+                    "device_context": True,
+                    "privacy_hashing": True,
+                    "direct_identifiers": self.privacy_mode == "debug",
+                },
+            },
+        )
+        #Mantiene timestamp UTC explícito usando el helper común de tiempo.
+        payload["timestamp"] = utc_now_iso()
+        return payload
 
     def publish(self) -> None:
         #Publica la telemetría de dispositivo exclusivamente mediante el Event Bus.
