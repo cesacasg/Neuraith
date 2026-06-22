@@ -1,0 +1,11 @@
+{
+  "name": "aureon",
+  "private": true,
+  "description": "Monorepo AUREON — scripts de conveniencia para el dashboard NEURAITH",
+  "homepage": "https://neuraith-probe.vercel.app",
+  "scripts": {
+    "dev": "npm run dev --prefix dashboard",
+    "build": "npm run build --prefix dashboard",
+    "install:dashboard": "npm install --prefix dashboard"
+  }
+}
